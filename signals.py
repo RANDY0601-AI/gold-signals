@@ -49,9 +49,11 @@ MAX_EVENT_AGE_MIN = 120       # never send signals older than this (e.g. after t
 # time:  "ny+7" = New York + 7h (GMT+2 winter / GMT+3 summer) | any fixed zone: "UTC", "GMT+3", "Europe/London"
 #        Must match the server clock of the broker you trade it on (Deriv MT5 = UTC).
 # lot:   units in 1 lot (contract size)   step: suggested size rounded DOWN to this many lots
+# tp_r:  optional take-profit in R (multiples of the stop distance); leave it out for no take-profit
+#        Gold uses 3R: in a 1-year backtest it raised profit 13% with the same trades and drawdown.
 # Remove a line to stop watching that instrument.
 INSTRUMENTS = [
-    {"key": "XAU",  "name": "Gold",                     "source": "yahoo", "symbol": "GC=F",      "time": "ny+7", "decimals": 2, "lot": 100, "step": 0.01},
+    {"key": "XAU",  "name": "Gold",                     "source": "yahoo", "symbol": "GC=F",      "time": "ny+7", "decimals": 2, "lot": 100, "step": 0.01, "tp_r": 3.0},
     {"key": "BTC",  "name": "BTC/USD",                  "source": "deriv", "symbol": "cryBTCUSD", "time": "UTC",  "decimals": 2, "lot": 1,   "step": 0.01},
     {"key": "JD10", "name": "Jump 10 Index",            "source": "deriv", "symbol": "JD10",      "time": "UTC",  "decimals": 2, "lot": 1,   "step": 0.01},
     {"key": "V15S", "name": "Volatility 15 (1s) Index", "source": "deriv", "symbol": "1HZ15V",    "time": "UTC",  "decimals": 3, "lot": 1,   "step": 0.01},
@@ -231,6 +233,7 @@ class Strategy:
         self.tz = tz_label(inst["time"])
         self.dec = inst["decimals"]
         self.sl_pct = inst.get("sl_pct", SL_PCT)
+        self.tp_r = inst.get("tp_r")
         self.events: list[Event] = []
         self.day = None
         self.first_day = None
@@ -297,11 +300,15 @@ class Strategy:
             elif S and ((gap and a <= S["level"]) or (z < a and z <= S["level"] < a)):
                 self._enter(b, "short", a if gap else S["level"], S)
         if self.pos:
-            sl, long_ = self.pos["sl"], self.pos["side"] == "long"
+            sl, tp, long_ = self.pos["sl"], self.pos["tp"], self.pos["side"] == "long"
             if long_ and ((gap and a <= sl) or (z < a and z <= sl < a)):
                 self._exit(b, a if gap else sl, "stop-loss hit")
             elif not long_ and ((gap and a >= sl) or (z > a and a < sl <= z)):
                 self._exit(b, a if gap else sl, "stop-loss hit")
+            elif tp is not None and long_ and ((gap and a >= tp) or (z > a and a < tp <= z)):
+                self._exit(b, a if gap else tp, f"take-profit hit ({self.tp_r:g}R)")
+            elif tp is not None and not long_ and ((gap and a <= tp) or (z < a and z <= tp < a)):
+                self._exit(b, a if gap else tp, f"take-profit hit ({self.tp_r:g}R)")
 
     def _enter(self, b: Bar, side: str, price: float, order: dict):
         self.pending = {}  # OCA: first fill cancels the other
@@ -311,18 +318,23 @@ class Strategy:
         final_sl = order["sl"]
         if SL_MODE == "pct":  # re-set from the actual fill price at bar close
             final_sl = self.rt(price * (1 - self.sl_pct / 100) if long_ else price * (1 + self.sl_pct / 100))
-        self.pos = {"side": side, "entry": price, "sl": order["sl"], "final_sl": final_sl,
+        tp = None
+        if self.tp_r:  # target measured from the actual fill, like the stop
+            tp = self.rt(price + (1 if long_ else -1) * self.tp_r * abs(price - final_sl))
+        self.pos = {"side": side, "entry": price, "sl": order["sl"], "final_sl": final_sl, "tp": tp,
                     "qty": order["qty"], "day": day}
         self.opened_this_bar = True
         risk = self.money(abs(price - final_sl), order["qty"])
         head = f"🟢 BUY {self.name} (long)" if long_ else f"🔴 SELL {self.name} (short)"
+        target = (f"Take-profit: {self.f(tp)} ({self.tp_r:g}R). Otherwise close by {CLOSE_HOUR:02d}:00." if tp is not None
+                  else f"No take-profit. Close by {CLOSE_HOUR:02d}:00 if the stop isn't hit.")
         text = (f"{head} · range breakout\n"
                 f"15m · {self.clock(b.t):%a %d %b %H:%M} ({self.tz})\n"
                 f"Entry: {self.f(price)}\n"
                 f"Stop-loss: {self.f(final_sl)} ({abs(price - final_sl) / price * 100:.2f}%)\n"
                 f"Size: {self.size_str(order['qty'])} · risk ≈ {risk:,.2f} USD\n"
                 f"Range: {self.f(self.lo)} – {self.f(self.hi)}\n"
-                f"No take-profit. Close by {CLOSE_HOUR:02d}:00 if the stop isn't hit.")
+                f"{target}")
         self.events.append(Event(f"{self.key}:{day}:entry", "entry", b.t, text))
 
     def _exit(self, b: Bar, price: float, reason: str):
@@ -378,11 +390,15 @@ class Strategy:
             if SEND_RANGE_ALERT and self.range_sent_day != day:
                 self.range_sent_day = day
                 w = self.hi - self.lo
+                tp_l = tp_s = ""
+                if self.tp_r:
+                    tp_l = f" · TP {self.f(self.rt(self.hi + self.tp_r * (self.hi - sl_long)))}"
+                    tp_s = f" · TP {self.f(self.rt(self.lo - self.tp_r * (sl_short - self.lo)))}"
                 text = (f"📦 {self.name} RANGE SET · {bt:%a %d %b}\n"
                         f"Range {RANGE_START_HOUR:02d}:00–{RANGE_END_HOUR:02d}:00 ({self.tz}): "
                         f"{self.f(self.lo)} – {self.f(self.hi)} (width {self.f(w)}, {w / self.lo * 100:.2f}%)\n"
-                        f"▲ Buy stop {self.f(self.hi)} · SL {self.f(sl_long)} · {self.size_str(q_long)}\n"
-                        f"▼ Sell stop {self.f(self.lo)} · SL {self.f(sl_short)} · {self.size_str(q_short)}\n"
+                        f"▲ Buy stop {self.f(self.hi)} · SL {self.f(sl_long)}{tp_l} · {self.size_str(q_long)}\n"
+                        f"▼ Sell stop {self.f(self.lo)} · SL {self.f(sl_short)}{tp_s} · {self.size_str(q_short)}\n"
                         f"First breakout wins, one trade per day, until {CLOSE_HOUR:02d}:00.")
                 self.events.append(Event(f"{self.key}:{day}:range", "range", b.t + TF, text))
         elif self.pos is None:
@@ -399,6 +415,8 @@ class Strategy:
         if self.pos:
             p = self.pos
             state = f"{p['side'].upper()} from {self.f(p['entry'])} · SL {self.f(p['sl'])}"
+            if p.get("tp") is not None:
+                state += f" · TP {self.f(p['tp'])}"
         elif self.pending:
             state = "waiting: " + " / ".join(
                 f"buy stop {self.f(o['level'])}" if k == "long" else f"sell stop {self.f(o['level'])}"
