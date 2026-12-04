@@ -119,6 +119,11 @@
     "XAU:2026-12-03:entry",
     "XAU:2026-12-03:exit",
     "XAU:2026-12-03:range",
+    "BTC:2026-12-04:entry",
+    "BTC:2026-12-04:range",
+    "JD10:2026-12-04:range",
+    "STEP:2026-12-04:range",
+    "V15S:2026-12-04:range",
     "XAU:2026-12-04:entry",
     "XAU:2026-12-04:range"
   ]
